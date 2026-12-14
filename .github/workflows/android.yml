@@ -10,26 +10,84 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     container:
       image: barichello/godot-ci:4.4.1
 
+    env:
+      HOME: /root
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_SDK_ROOT: /opt/android-sdk
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract game project
+      - name: Check build environment
+        run: |
+          godot --version
+          java -version
+          echo "HOME=$HOME"
+          echo "JAVA_HOME=$JAVA_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+      - name: Extract project
         run: |
           mkdir -p project_src build
           unzip -q RustMobile_Full_Alpha.zip -d project_src
+
           PROJECT_DIR=$(find project_src -name project.godot -printf '%h\n' | head -n 1)
+
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: project.godot not found in ZIP"
+            echo "ERROR: project.godot not found"
             exit 1
           fi
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Install export templates
+        run: |
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.4.1.stable"
+          mkdir -p "$TEMPLATE_DIR"
+
+          if [ ! -f "$TEMPLATE_DIR/android_debug.apk" ]; then
+            wget -q \
+              https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_export_templates.tpz \
+              -O /tmp/templates.tpz
+
+            unzip -q /tmp/templates.tpz -d /tmp/godot_templates
+            cp -r /tmp/godot_templates/templates/. "$TEMPLATE_DIR/"
+          fi
+
+      - name: Create debug signing key
+        run: |
+          mkdir -p "$HOME/.android"
+
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Configure Android export
         run: |
+          mkdir -p "$HOME/.config/godot"
+
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          EOF
+
           cat > "$PROJECT_DIR/export_presets.cfg" <<'EOF'
           [preset.0]
           name="Android"
@@ -51,21 +109,29 @@ jobs:
           package/unique_name="org.example.rustmobile"
           version/code=1
           version/name="1.0"
+          keystore/debug="/root/.android/debug.keystore"
+          keystore/debug_user="androiddebugkey"
+          keystore/debug_password="android"
           EOF
 
       - name: Import project
         run: |
-          godot --headless --path "$PROJECT_DIR" --editor --quit
+          godot --headless --editor --path "$PROJECT_DIR" --quit
 
-      - name: Export Android APK
+      - name: Export APK
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/build"
+
           godot --headless --path "$PROJECT_DIR" \
             --export-debug "Android" \
             "$GITHUB_WORKSPACE/build/RustMobile.apk"
+
+          test -s "$GITHUB_WORKSPACE/build/RustMobile.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: RustMobile-APK
           path: build/RustMobile.apk
+          if-no-files-found: error
           
